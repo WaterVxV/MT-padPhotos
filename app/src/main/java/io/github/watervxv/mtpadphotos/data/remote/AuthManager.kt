@@ -4,8 +4,12 @@ import io.github.watervxv.mtpadphotos.data.local.prefs.SecureKeyStore
 import io.github.watervxv.mtpadphotos.data.local.prefs.SettingsStore
 import io.github.watervxv.mtpadphotos.data.sync.ConnectionMonitor
 import io.github.watervxv.mtpadphotos.data.remote.dto.AuthCodeRequest
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.net.URLEncoder
 
 class AuthManager(
@@ -19,16 +23,21 @@ class AuthManager(
         private const val REFRESH_THRESHOLD_MS = 60 * 60 * 1000L
     }
 
-    val authCode: Flow<String?> = settingsStore.authCode
-    val authCodeExpiresAt: Flow<Long> = settingsStore.authCodeExpiresAt
+    private val _authCode = MutableStateFlow(secureKeyStore.getAuthCode())
+    val authCode: StateFlow<String?> = _authCode.asStateFlow()
+
+    private val legacyMigrationMutex = Mutex()
+    @Volatile
+    private var legacyMigrationCompleted = false
 
     fun getServerUrl(): String? = secureKeyStore.getServerUrl()
     fun getApiKey(): String? = secureKeyStore.getApiKey()
 
     suspend fun ensureAuthCode(): Result<String> {
+        migrateLegacyAuthCodeIfNeeded()
         val now = System.currentTimeMillis()
-        val currentCode = settingsStore.authCode.first()
-        val expiresAt = settingsStore.authCodeExpiresAt.first()
+        val currentCode = secureKeyStore.getAuthCode()
+        val expiresAt = secureKeyStore.getAuthCodeExpiresAt()
 
         if (!currentCode.isNullOrBlank() && now < (expiresAt - REFRESH_THRESHOLD_MS)) {
             return Result.success(currentCode)
@@ -42,7 +51,7 @@ class AuthManager(
      * 让 URL 仍可构建，命中图片磁盘缓存（缓存 key 已剥离 auth_code）。
      */
     suspend fun usableAuthCode(): String? =
-        ensureAuthCode().getOrElse { settingsStore.authCode.first() }
+        ensureAuthCode().getOrElse { secureKeyStore.getAuthCode() }
 
     suspend fun refreshAuthCode(): Result<String> {
         val apiKey = secureKeyStore.getApiKey()
@@ -54,7 +63,9 @@ class AuthManager(
                 val code = response.body()?.authCode
                 if (!code.isNullOrBlank()) {
                     val expiresAt = System.currentTimeMillis() + AUTH_CODE_TTL_MS
-                    settingsStore.saveAuthCode(code, expiresAt)
+                    secureKeyStore.saveAuthCode(code, expiresAt)
+                    settingsStore.clearAuthCode()
+                    _authCode.value = code
                     // 能换到码 = 服务器可达
                     connectionMonitor.onConnected()
                     Result.success(code)
@@ -82,6 +93,23 @@ class AuthManager(
         }
     }
 
+    private suspend fun migrateLegacyAuthCodeIfNeeded() {
+        if (legacyMigrationCompleted) return
+        legacyMigrationMutex.withLock {
+            if (legacyMigrationCompleted) return@withLock
+
+            val legacyCode = settingsStore.authCode.first()
+            val legacyExpiresAt = settingsStore.authCodeExpiresAt.first()
+            if (!legacyCode.isNullOrBlank()) {
+                secureKeyStore.saveAuthCode(legacyCode, legacyExpiresAt)
+                _authCode.value = legacyCode
+            }
+            // 无论是否存在有效旧码，都删除旧 DataStore 中的明文副本及过期时间。
+            settingsStore.clearAuthCode()
+            legacyMigrationCompleted = true
+        }
+    }
+
     fun encodeAuthCodeForUrl(code: String): String =
         URLEncoder.encode(code, "UTF-8")
 
@@ -90,9 +118,21 @@ class AuthManager(
         secureKeyStore.saveApiKey(apiKey)
     }
 
+    fun restoreCredentials(serverUrl: String, apiKey: String, authCode: String?, expiresAt: Long) {
+        saveCredentials(serverUrl, apiKey)
+        if (authCode.isNullOrBlank()) {
+            secureKeyStore.clearAuthCode()
+        } else {
+            secureKeyStore.saveAuthCode(authCode, expiresAt)
+        }
+        _authCode.value = authCode
+    }
+
     suspend fun clearCredentials() {
         secureKeyStore.clearApiKey()
+        secureKeyStore.clearAuthCode()
         settingsStore.clearAuthCode()
+        _authCode.value = null
     }
 }
 

@@ -16,3 +16,6 @@ app/build/
 keystore/
 # 含密码的本地配置：仓库只保留含占位符的模板
 gradle.properties.bak
+
+# 本机编译工具链（JDK/SDK/Gradle 分发包，体积大且含本机路径，切勿提交）
+.tooling/

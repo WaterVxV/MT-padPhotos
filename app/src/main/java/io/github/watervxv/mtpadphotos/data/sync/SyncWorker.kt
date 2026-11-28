@@ -26,6 +26,10 @@ class SyncWorker(
     companion object {
         private const val WORK_NAME = "mtpadphotos_sync"
 
+        fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+        }
+
         fun schedule(context: Context, frequencyKey: String) {
             val workManager = WorkManager.getInstance(context)
             when (frequencyKey) {

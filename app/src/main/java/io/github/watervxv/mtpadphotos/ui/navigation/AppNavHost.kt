@@ -51,6 +51,7 @@ fun AppNavHost(
 ) {
     val onboardingCompleted by settingsRepository.onboardingCompleted.collectAsState()
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val startDestination = when {
         !onboardingCompleted -> Routes.ONBOARDING
         secureKeyStore.hasPin() && !MainActivity.pinVerifiedThisProcess -> Routes.PIN_GATE
@@ -88,11 +89,15 @@ fun AppNavHost(
                     navController.navigate(Routes.SETTINGS)
                 },
                 onLogout = {
-                    scope.launch { authManager.clearCredentials() }
-                    settingsRepository.resetOnboarding()
-                    settingsRepository.setInitialSyncCompleted(false)
-                    navController.navigate(Routes.ONBOARDING) {
-                        popUpTo(navController.graph.id) { inclusive = true }
+                    scope.launch {
+                        io.github.watervxv.mtpadphotos.data.sync.SyncWorker.cancel(context)
+                        if (syncManager.clearLocalAccountData().isFailure) return@launch
+                        authManager.clearCredentials()
+                        settingsRepository.resetOnboarding()
+                        settingsRepository.setInitialSyncCompleted(false)
+                        navController.navigate(Routes.ONBOARDING) {
+                            popUpTo(navController.graph.id) { inclusive = true }
+                        }
                     }
                 }
             )
@@ -117,9 +122,24 @@ fun AppNavHost(
                 secureKeyStore = secureKeyStore,
                 authManager = authManager,
                 onBack = { navController.popBackStack() },
-                onServerConfigSaved = {
-                    // 服务器配置变更后立即强制重同步，刷新相册与封面
-                    scope.launch { syncManager.syncAll(force = true) }
+                onServerConfigSaved = { clearLocalData ->
+                    val localDataResult = if (clearLocalData) {
+                        io.github.watervxv.mtpadphotos.data.sync.SyncWorker.cancel(context)
+                        syncManager.clearLocalAccountData()
+                    } else {
+                        Result.success(Unit)
+                    }
+                    if (localDataResult.isSuccess) {
+                        if (clearLocalData) {
+                            io.github.watervxv.mtpadphotos.data.sync.SyncWorker.schedule(
+                                context,
+                                settingsRepository.syncFrequency.value
+                            )
+                        }
+                        // 同步失败由现有同步状态展示，不把已经成功的配置保存误判为失败。
+                        syncManager.syncAll(force = true)
+                    }
+                    localDataResult
                 }
             )
         }

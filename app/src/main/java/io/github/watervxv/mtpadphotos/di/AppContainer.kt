@@ -2,6 +2,7 @@ package io.github.watervxv.mtpadphotos.di
 
 import android.content.Context
 import androidx.room.Room
+import io.github.watervxv.mtpadphotos.BuildConfig
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import io.github.watervxv.mtpadphotos.data.local.db.AppDatabase
 import io.github.watervxv.mtpadphotos.data.local.prefs.SecureKeyStore
@@ -57,16 +58,21 @@ class AppContainer(context: Context) {
     }
 
     private val okHttpClient: OkHttpClient by lazy {
-        val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
-        }
-        OkHttpClient.Builder()
+        val clientBuilder = OkHttpClient.Builder()
             .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
             .addInterceptor(DynamicBaseUrlInterceptor { secureKeyStore.getServerUrl() })
             .addInterceptor(AuthInterceptor { secureKeyStore.getApiKey() })
-            .addInterceptor(logging)
-            .build()
+
+        if (BuildConfig.DEBUG) {
+            val logging = HttpLoggingInterceptor().apply {
+                level = HttpLoggingInterceptor.Level.BASIC
+                redactHeader("x-api-key")
+                redactHeader("Authorization")
+            }
+            clientBuilder.addInterceptor(logging)
+        }
+        clientBuilder.build()
     }
 
     private val retrofit: Retrofit by lazy {
@@ -99,7 +105,13 @@ class AppContainer(context: Context) {
             mediaFileDao = if (realMode) database.mediaFileDao() else null,
             deleteLogCursorDao = if (realMode) database.deleteLogCursorDao() else null,
             connectionMonitor = connectionMonitor,
-            networkMonitor = networkMonitor
+            networkMonitor = networkMonitor,
+            localDataCleaner = {
+                database.clearAllTables()
+                cacheManager.clearCache().getOrThrow()
+                cacheManager.clearMemoryCache()
+                settingsStore.setInitialSyncCompleted(false)
+            }
         )
     }
 

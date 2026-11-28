@@ -10,6 +10,7 @@ import io.github.watervxv.mtpadphotos.data.repo.DefaultAlbumRepository
 import io.github.watervxv.mtpadphotos.util.NetworkMonitor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -31,8 +32,11 @@ class SyncManager(
     private val mediaFileDao: MediaFileDao?,
     private val deleteLogCursorDao: DeleteLogCursorDao?,
     val connectionMonitor: ConnectionMonitor,
-    private val networkMonitor: NetworkMonitor
+    private val networkMonitor: NetworkMonitor,
+    private val localDataCleaner: suspend () -> Unit
 ) {
+    private val accountDataMutex = kotlinx.coroutines.sync.Mutex()
+
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing
 
@@ -58,7 +62,21 @@ class SyncManager(
         private const val MIN_SYNC_INTERVAL_MS = 5 * 60 * 1000L
     }
 
-    suspend fun syncAll(force: Boolean = false): Result<Unit> {
+    suspend fun syncAll(force: Boolean = false): Result<Unit> =
+        accountDataMutex.withLock { syncAllExclusive(force) }
+
+    suspend fun clearLocalAccountData(): Result<Unit> =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            accountDataMutex.withLock {
+                runCatching {
+                    localDataCleaner()
+                    lastSyncSuccessAt = 0L
+                    _syncProgress.value = SyncProgress()
+                }
+            }
+        }
+
+    private suspend fun syncAllExclusive(force: Boolean): Result<Unit> {
         if (albumRepository == null || api == null) {
             // 假数据验收模式：不执行真实同步，进度置为完成态
             _syncProgress.value = SyncProgress(isSyncing = false, total = 0, processed = 0)

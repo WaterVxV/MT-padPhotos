@@ -67,7 +67,7 @@ fun SettingsScreen(
     secureKeyStore: SecureKeyStore,
     authManager: AuthManager,
     onBack: () -> Unit,
-    onServerConfigSaved: () -> Unit
+    onServerConfigSaved: suspend (clearLocalData: Boolean) -> Result<Unit>
 ) {
     val scope = rememberCoroutineScope()
     Scaffold(
@@ -210,7 +210,7 @@ fun SettingsScreen(
 private fun ServerConnectionSection(
     authManager: AuthManager,
     secureKeyStore: SecureKeyStore,
-    onSaved: () -> Unit
+    onSaved: suspend (clearLocalData: Boolean) -> Result<Unit>
 ) {
     // 预填当前已保存的配置；API Key 不落日志
     var serverUrl by remember { mutableStateOf(secureKeyStore.getServerUrl() ?: "") }
@@ -219,7 +219,53 @@ private fun ServerConnectionSection(
     var isVerifying by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
+    var showDataClearChoice by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    fun verifyAndSave(clearLocalData: Boolean) {
+        val normalizedUrl = serverUrl.trim().trimEnd('/')
+            .let { if (it.startsWith("http://") || it.startsWith("https://")) it else "http://$it" }
+        val trimmedKey = apiKey.trim()
+        val oldUrl = secureKeyStore.getServerUrl()
+        val oldKey = secureKeyStore.getApiKey()
+        val oldAuthCode = secureKeyStore.getAuthCode()
+        val oldExpiresAt = secureKeyStore.getAuthCodeExpiresAt()
+
+        isVerifying = true
+        message = null
+        scope.launch {
+            authManager.saveCredentials(normalizedUrl, trimmedKey)
+            val authResult = authManager.refreshAuthCode()
+            val saveResult = if (authResult.isSuccess) onSaved(clearLocalData) else authResult.map { }
+
+            if (authResult.isSuccess && saveResult.isSuccess) {
+                isVerifying = false
+                isError = false
+                message = if (clearLocalData) {
+                    "已保存，本地数据已清除"
+                } else {
+                    "已保存，服务器连接成功"
+                }
+            } else {
+                if (oldUrl != null && oldKey != null) {
+                    authManager.restoreCredentials(oldUrl, oldKey, oldAuthCode, oldExpiresAt)
+                }
+                isVerifying = false
+                isError = true
+                val error = authResult.exceptionOrNull() ?: saveResult.exceptionOrNull()
+                message = if (authResult.isSuccess) {
+                    "本地数据处理失败，已恢复原服务器配置，请重试"
+                } else {
+                    when (error) {
+                        is java.net.UnknownHostException -> "无法解析地址，请检查 NAS 地址（配置未保存）"
+                        is java.net.ConnectException -> "无法连接 NAS，请检查地址与网络（配置未保存）"
+                        is java.net.SocketTimeoutException -> "连接超时，请检查 NAS 地址与网络（配置未保存）"
+                        else -> error?.message?.takeIf { it.isNotBlank() } ?: "验证失败，配置未保存"
+                    }
+                }
+            }
+        }
+    }
 
     Column {
         OutlinedTextField(
@@ -260,7 +306,6 @@ private fun ServerConnectionSection(
         Button(
             enabled = !isVerifying,
             onClick = {
-                if (isVerifying) return@Button
                 val normalizedUrl = serverUrl.trim().trimEnd('/')
                     .let { if (it.startsWith("http://") || it.startsWith("https://")) it else "http://$it" }
                 val trimmedKey = apiKey.trim()
@@ -273,38 +318,10 @@ private fun ServerConnectionSection(
                         isError = true
                         message = "请输入 API Key"
                     }
-                    else -> {
-                        // 记住旧配置，验证失败时回滚，避免把可用配置改坏
-                        val oldUrl = secureKeyStore.getServerUrl()
-                        val oldKey = secureKeyStore.getApiKey()
-                        isVerifying = true
-                        message = null
-                        scope.launch {
-                            authManager.saveCredentials(normalizedUrl, trimmedKey)
-                            authManager.refreshAuthCode().fold(
-                                onSuccess = {
-                                    isVerifying = false
-                                    isError = false
-                                    message = "已保存，服务器连接成功"
-                                    onSaved()
-                                },
-                                onFailure = { e ->
-                                    // 回滚到旧配置，保证原连接不被改坏
-                                    if (oldUrl != null && oldKey != null) {
-                                        authManager.saveCredentials(oldUrl, oldKey)
-                                    }
-                                    isVerifying = false
-                                    isError = true
-                                    message = when (e) {
-                                        is java.net.UnknownHostException -> "无法解析地址，请检查 NAS 地址（配置未保存）"
-                                        is java.net.ConnectException -> "无法连接 NAS，请检查地址与网络（配置未保存）"
-                                        is java.net.SocketTimeoutException -> "连接超时，请检查 NAS 地址与网络（配置未保存）"
-                                        else -> e.message?.takeIf { it.isNotBlank() } ?: "验证失败，配置未保存"
-                                    }
-                                }
-                            )
-                        }
+                    normalizedUrl != secureKeyStore.getServerUrl() || trimmedKey != secureKeyStore.getApiKey() -> {
+                        showDataClearChoice = true
                     }
+                    else -> verifyAndSave(clearLocalData = false)
                 }
             },
             modifier = Modifier.fillMaxWidth()
@@ -315,6 +332,58 @@ private fun ServerConnectionSection(
             }
             Text(if (isVerifying) "正在验证…" else "保存并验证")
         }
+    }
+
+    if (showDataClearChoice) {
+        AlertDialog(
+            onDismissRequest = { showDataClearChoice = false },
+            title = {
+                Text(
+                    "警告：默认清除全部本地相册数据",
+                    color = MaterialTheme.colorScheme.error
+                )
+            },
+            text = {
+                Column {
+                    Text(
+                        "清除后无法恢复，包括相册与媒体记录、播放位置、同步记录，以及全部离线图片缓存。",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        "如果只是更换 IP、域名或端口，可以选择保留数据。若切换到另一台 NAS 或另一个账号，请务必清除，避免显示旧账号内容。"
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDataClearChoice = false
+                        verifyAndSave(clearLocalData = true)
+                    },
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("清除数据并切换")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showDataClearChoice = false
+                        verifyAndSave(clearLocalData = false)
+                    }) {
+                        Text("保留数据并切换")
+                    }
+                    TextButton(onClick = { showDataClearChoice = false }) {
+                        Text("取消")
+                    }
+                }
+            }
+        )
     }
 }
 

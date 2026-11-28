@@ -87,10 +87,6 @@ class SettingsStore(private val context: Context) {
     suspend fun completeOnboarding() = dataStore.edit { it[Keys.ONBOARDING_COMPLETED] = true }
     suspend fun resetOnboarding() = dataStore.edit { it[Keys.ONBOARDING_COMPLETED] = false }
     suspend fun markTutorialShown() = dataStore.edit { it[Keys.TUTORIAL_SHOWN] = true }
-    suspend fun saveAuthCode(code: String, expiresAt: Long) = dataStore.edit {
-        it[Keys.AUTH_CODE] = code
-        it[Keys.AUTH_CODE_EXPIRES_AT] = expiresAt
-    }
     suspend fun setLastAlbumId(value: String) = dataStore.edit { it[Keys.LAST_ALBUM_ID] = value }
     suspend fun dismissRomGuide() = dataStore.edit { it[Keys.ROM_GUIDE_DISMISSED] = true }
     suspend fun setInitialSyncCompleted(value: Boolean) = dataStore.edit { it[Keys.INITIAL_SYNC_COMPLETED] = value }

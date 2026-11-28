@@ -22,6 +22,10 @@ class CacheManager(private val context: Context) {
         }
     }
 
+    fun clearMemoryCache() {
+        Coil.imageLoader(context).memoryCache?.clear()
+    }
+
     suspend fun cacheSizeBytes(): Long = withContext(Dispatchers.IO) {
         runCatching {
             var size = 0L

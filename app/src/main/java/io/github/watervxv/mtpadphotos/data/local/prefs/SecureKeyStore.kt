@@ -26,6 +26,8 @@ class SecureKeyStore(context: Context) {
     companion object {
         private const val KEY_API_KEY = "api_key"
         private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_AUTH_CODE = "auth_code"
+        private const val KEY_AUTH_CODE_EXPIRES_AT = "auth_code_expires_at"
 
         private const val KEY_PIN_HASH = "pin_hash"
         private const val KEY_PIN_SALT = "pin_salt"
@@ -43,6 +45,18 @@ class SecureKeyStore(context: Context) {
 
     fun saveServerUrl(url: String) = prefs.edit().putString(KEY_SERVER_URL, url).apply()
     fun getServerUrl(): String? = prefs.getString(KEY_SERVER_URL, null)
+
+    fun saveAuthCode(code: String, expiresAt: Long) = prefs.edit()
+        .putString(KEY_AUTH_CODE, code)
+        .putLong(KEY_AUTH_CODE_EXPIRES_AT, expiresAt)
+        .apply()
+
+    fun getAuthCode(): String? = prefs.getString(KEY_AUTH_CODE, null)
+    fun getAuthCodeExpiresAt(): Long = prefs.getLong(KEY_AUTH_CODE_EXPIRES_AT, 0L)
+    fun clearAuthCode() = prefs.edit()
+        .remove(KEY_AUTH_CODE)
+        .remove(KEY_AUTH_CODE_EXPIRES_AT)
+        .apply()
 
     // ---- PIN 锁 ----
 
