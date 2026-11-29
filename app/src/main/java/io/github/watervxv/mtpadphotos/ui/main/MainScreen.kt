@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,11 +43,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,13 +56,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import io.github.watervxv.mtpadphotos.data.media.MediaUrlBuilder
@@ -115,6 +126,9 @@ fun MainScreen(
     val romGuide = remember { RomDetector.currentGuide() }
     var syncAttempted by remember { mutableStateOf(false) }
 
+    // 教程高亮目标：主界面真实控件在窗口坐标系中的 bounds，由 onGloballyPositioned 测量
+    val tutorialTargets = remember { mutableStateMapOf<String, Rect>() }
+
     LaunchedEffect(query) {
         if (query.isBlank()) {
             searchResults = emptyList()
@@ -156,14 +170,56 @@ fun MainScreen(
         query.isBlank() || it.name.contains(query, ignoreCase = true)
     }
 
+    // —— 自实现下拉刷新 ——
+    // material3 1.3.0 的 PullToRefreshBox 在本布局（嵌套 Column + LazyVerticalGrid、沉浸式全屏）
+    // 真机上完全不触发，改为自管理嵌套滚动：列表滚到顶部后的剩余下拉位移累积为拉出距离，
+    // 越过阈值松手即触发同步；指示器自行绘制，不依赖库内部行为
+    val density = LocalDensity.current
+    val refreshTriggerPx = with(density) { 96.dp.toPx() }
+    val maxPullPx = with(density) { 144.dp.toPx() }
+    var pullDistance by remember { mutableFloatStateOf(0f) }
+    val pullToRefreshConnection = remember(refreshTriggerPx, maxPullPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                // 指示器已拉出时，向上拖先收指示器，收完再让列表滚动
+                if (source == NestedScrollSource.UserInput && pullDistance > 0f && available.y < 0f) {
+                    val consumed = available.y.coerceAtLeast(-pullDistance)
+                    pullDistance += consumed
+                    return Offset(0f, consumed)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                // 列表已在顶部仍向下拖：剩余位移累积为拉出距离（普通滚动不受影响）
+                if (source == NestedScrollSource.UserInput && available.y > 0f) {
+                    val taken = available.y.coerceAtMost(maxPullPx - pullDistance).coerceAtLeast(0f)
+                    pullDistance += taken
+                    return Offset(0f, taken)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (pullDistance <= 0f) return available // 不拦截普通滚动的惯性
+                // 松手：达到阈值触发同步，随后拉出距离复位（同步期间指示器由 isSyncing 保持显示）
+                if (pullDistance >= refreshTriggerPx) {
+                    scope.launch { syncManager.syncAll(force = true) }
+                }
+                pullDistance = 0f
+                return Velocity.Zero
+            }
+        }
+    }
+
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background
     ) {
-        PullToRefreshBox(
-            isRefreshing = isSyncing,
-            onRefresh = { scope.launch { syncManager.syncAll(force = true) } },
-            modifier = Modifier.fillMaxSize()
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .nestedScroll(pullToRefreshConnection)
         ) {
             Column(
                 modifier = Modifier
@@ -173,7 +229,9 @@ fun MainScreen(
                 TopBar(
                     query = query,
                     onQueryChange = { query = it },
-                    onSettingsClick = onSettingsClick
+                    onSettingsClick = onSettingsClick,
+                    onSearchFieldPositioned = { tutorialTargets["search"] = it },
+                    onSettingsIconPositioned = { tutorialTargets["settings"] = it }
                 )
                 if (!isOnline) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -225,8 +283,29 @@ fun MainScreen(
                         authCode = authCode,
                         urlBuilder = urlBuilder,
                         albumRepository = albumRepository,
-                        onAlbumClick = onAlbumClick
+                        onAlbumClick = onAlbumClick,
+                        onGridPositioned = { tutorialTargets["albumGrid"] = it }
                     )
+                }
+            }
+
+            // 下拉刷新指示器：位置随拉出距离增长（松手/收起后复位），
+            // 同步进行中固定显示不确定进度
+            if (isSyncing || pullDistance > 0f) {
+                val indicatorOffset = with(density) { maxOf(16.dp, pullDistance.toDp()) }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .offset(y = indicatorOffset)
+                ) {
+                    if (isSyncing) {
+                        CircularProgressIndicator(modifier = Modifier.size(40.dp))
+                    } else {
+                        CircularProgressIndicator(
+                            progress = { (pullDistance / refreshTriggerPx).coerceIn(0f, 1f) },
+                            modifier = Modifier.size(40.dp)
+                        )
+                    }
                 }
             }
         }
@@ -235,19 +314,22 @@ fun MainScreen(
             RomGuideDialog(guide = romGuide, onDismiss = { showRomGuide = false })
         }
 
-        if (!tutorialShown) {
-            TutorialOverlay(
-                onFinish = { settingsRepository.markTutorialShown() },
-                onSkip = { settingsRepository.markTutorialShown() }
-            )
-        }
-
         // 首次登录后的阻塞式同步遮罩，完成后自动消失；假数据模式下不显示
         if (!initialSyncCompleted && syncManager.isRealSyncEnabled) {
             InitialSyncOverlay(
                 progress = syncProgress,
                 onRetry = { scope.launch { syncManager.syncAll(force = true) } },
                 onLogout = onLogout
+            )
+        }
+
+        // 首次启动教程画在同步遮罩之后（同 Box 内后绘制在上层）：
+        // 旧顺序里教程被同步遮罩盖住，首次同步完成前不可见、按钮也不可点
+        if (!tutorialShown) {
+            TutorialOverlay(
+                targets = tutorialTargets,
+                onFinish = { settingsRepository.markTutorialShown() },
+                onSkip = { settingsRepository.markTutorialShown() }
             )
         }
     }
@@ -353,7 +435,10 @@ private fun InitialSyncOverlay(
 private fun TopBar(
     query: String,
     onQueryChange: (String) -> Unit,
-    onSettingsClick: () -> Unit
+    onSettingsClick: () -> Unit,
+    // 教程高亮用的控件 bounds 上报（窗口坐标）
+    onSearchFieldPositioned: (Rect) -> Unit = {},
+    onSettingsIconPositioned: (Rect) -> Unit = {}
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -362,7 +447,9 @@ private fun TopBar(
         TextField(
             value = query,
             onValueChange = onQueryChange,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .onGloballyPositioned { onSearchFieldPositioned(it.boundsInWindow()) },
             placeholder = { Text("搜索照片或相册") },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             singleLine = true,
@@ -377,7 +464,10 @@ private fun TopBar(
             )
         )
         Spacer(modifier = Modifier.width(12.dp))
-        IconButton(onClick = onSettingsClick) {
+        IconButton(
+            onClick = onSettingsClick,
+            modifier = Modifier.onGloballyPositioned { onSettingsIconPositioned(it.boundsInWindow()) }
+        ) {
             Icon(
                 imageVector = Icons.Default.Settings,
                 contentDescription = "设置",
@@ -420,10 +510,12 @@ private fun AlbumGrid(
     authCode: String?,
     urlBuilder: MediaUrlBuilder,
     albumRepository: AlbumRepository,
-    onAlbumClick: (Album) -> Unit
+    onAlbumClick: (Album) -> Unit,
+    onGridPositioned: (Rect) -> Unit = {}
 ) {
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 160.dp),
+        modifier = Modifier.onGloballyPositioned { onGridPositioned(it.boundsInWindow()) },
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
